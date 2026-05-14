@@ -69,6 +69,9 @@ bool mcpOutputState[MCP_OUTPUT_COUNT] = {false, false, false};
 static const int IR_CHANNELS = 8;
 int irValues[IR_CHANNELS];
 bool buttons[8];
+int irRawAdc = 0;
+uint8_t muxChannel = 0;
+bool irModEnabled = false;
 
 // Goertzel config
 const int GOERTZEL_SAMPLES = 64; // samples per channel for Goertzel
@@ -422,6 +425,12 @@ void initIMU()
 
 void setIRChannel(uint8_t ch)
 {
+  ch &= 0x07;
+  muxChannel = ch;
+  mcpOutputState[0] = (ch & 0x01) != 0;
+  mcpOutputState[1] = (ch & 0x02) != 0;
+  mcpOutputState[2] = (ch & 0x04) != 0;
+  if (!mcp_ok) return;
   mcp.digitalWrite(IR_S0, ch & 0x01);
   mcp.digitalWrite(IR_S1, (ch >> 1) & 0x01);
   mcp.digitalWrite(IR_S2, (ch >> 2) & 0x01);
@@ -504,48 +513,10 @@ void readIR()
 {
   if (!mcp_ok) return;
 
-  for (int ch = 0; ch < IR_CHANNELS; ch++)
-  {
-    setIRChannel(ch);
-
-    delayMicroseconds(80); // settle mux + ADC
-
-    // take a small burst of samples for goertzel
-    unsigned long t0 = micros();
-    for (int s = 0; s < GOERTZEL_SAMPLES; s++)
-    {
-      int v = analogRead(IR_ANALOG_PIN);
-      goertzelBuf[ch][s] = v;
-      // keep latest value for display
-      if (s == GOERTZEL_SAMPLES - 1) irValues[ch] = v;
-    }
-    unsigned long t1 = micros();
-
-    // compute effective sample rate
-    float sampleRate = (float)GOERTZEL_SAMPLES * 1000000.0f / (float)max(1UL, (t1 - t0));
-    // compute goertzel magnitude at PWM frequency
-    float mag = 0.0f;
-    // run goertzel on buffer
-    {
-      int N = GOERTZEL_SAMPLES;
-      float target = (float)PWM_FREQUENCY_HZ;
-      float kf = (0.5f + ((N * target) / sampleRate));
-      int k = (int)kf;
-      float omega = (2.0f * PI * k) / N;
-      float coeff = 2.0f * cos(omega);
-      float q0 = 0, q1 = 0, q2 = 0;
-      for (int n = 0; n < N; n++)
-      {
-        q0 = coeff * q1 - q2 + (float)goertzelBuf[ch][n];
-        q2 = q1;
-        q1 = q0;
-      }
-      float real = (q1 - q2 * cos(omega));
-      float imag = (q2 * sin(omega));
-      mag = sqrt(real * real + imag * imag);
-    }
-    goertzelVal[ch] = mag;
-  }
+  setIRChannel(muxChannel);
+  delayMicroseconds(80); // settle mux + ADC
+  irRawAdc = analogRead(IR_ANALOG_PIN);
+  irValues[muxChannel] = irRawAdc;
 }
 
 // =========================
@@ -554,10 +525,10 @@ void readIR()
 
 String page()
 {
-  // Modern single-page UI with charts and live updates
+  // Single-page UI with one IR raw ADC plot and manual controls
   String html = "<!doctype html><html><head>";
   html += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
-  html += "<style>body{font-family:Arial,Helvetica,sans-serif;margin:12px;}header{display:flex;align-items:center;gap:12px;}h2{margin:0} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;} .card{padding:10px;border-radius:6px;border:1px solid #ddd;background:#fff;} canvas{width:100%;height:160px}</style>";
+  html += "<style>body{font-family:Arial,Helvetica,sans-serif;margin:12px;}header{display:flex;align-items:center;gap:12px;}h2{margin:0} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;} .card{padding:10px;border-radius:6px;border:1px solid #ddd;background:#fff;} canvas{width:100%;height:180px} button{margin:2px;padding:6px 10px} .chip{display:inline-block;padding:2px 8px;border-radius:12px;background:#f0f0f0;margin-left:8px}</style>";
   html += "<script src=\"https://cdn.jsdelivr.net/npm/chart.js\"></script>";
   html += "</head><body>";
   html += "<header><h2>STHYMULI STATUS</h2><div style=\"margin-left:auto\">PWM:" + String(PWM_FREQUENCY_HZ) + " Hz</div></header>";
@@ -565,22 +536,21 @@ String page()
   html += "<div class=\"card\"><h3>I2C Devices</h3><div id=\"i2c\">scanning...</div></div>";
   html += "<div class=\"card\"><h3>Health</h3><div id=\"health\"></div></div>";
   html += "<div class=\"card\"><h3>IMU (6-axis)</h3><div id=\"imu\">loading...</div></div>";
+  html += "<div class=\"card\"><h3>IR Modulation</h3><div>State: <span id=\"irmod\">OFF</span></div><button onclick=\"setIrMod(1)\">ON</button><button onclick=\"setIrMod(0)\">OFF</button><button onclick=\"toggleIrMod()\">TOGGLE</button></div>";
   html += "</div>";
   html += "<h3>Buttons</h3><div class=\"grid\">";
   for (int i = 0; i < IR_CHANNELS; i++) html += "<div class=\"card\" id=\"btn" + String(i) + "\">CH" + String(i) + "</div>";
   html += "</div>";
 
-  html += "<h3>MCP Pins</h3><div class=\"grid\">";
-  html += "<div class=\"card\"><h4>Outputs</h4><div id=\"mcpout\">loading...</div></div>";
-  html += "<div class=\"card\"><h4>Inputs</h4><div id=\"mcpin\">loading...</div></div>";
+  html += "<h3>MUX Control</h3><div class=\"grid\">";
+  html += "<div class=\"card\"><h4>S0 / S1 / S2</h4><div>S0: <span id=\"s0\">0</span> <button onclick=\"setMuxBit(0,0)\">0</button><button onclick=\"setMuxBit(0,1)\">1</button></div><div>S1: <span id=\"s1\">0</span> <button onclick=\"setMuxBit(1,0)\">0</button><button onclick=\"setMuxBit(1,1)\">1</button></div><div>S2: <span id=\"s2\">0</span> <button onclick=\"setMuxBit(2,0)\">0</button><button onclick=\"setMuxBit(2,1)\">1</button></div><div>Channel: <span id=\"muxch\">0</span></div></div>";
+  html += "<div class=\"card\"><h4>Quick Channel Select</h4>";
+  for (int ch = 0; ch < 8; ch++) html += "<button onclick=\"setMuxChannel(" + String(ch) + ")\">CH" + String(ch) + "</button>";
   html += "</div>";
-  html += "<h3>IR Channels (live)</h3>";
-  html += "<div class=\"grid\">";
-  for (int i = 0; i < IR_CHANNELS; i++)
-  {
-    html += "<div class=\"card\"><div>CH" + String(i) + " - <span id=\"val" + String(i) + "\">0</span> - Goertzel: <span id=\"g" + String(i) + "\">0</span></div><canvas id=\"c" + String(i) + "\" width=\"400\" height=\"160\"></canvas></div>";
-  }
   html += "</div>";
+
+  html += "<h3>IR Analog Raw ADC <span class=\"chip\" id=\"rawv\">0</span></h3>";
+  html += "<div class=\"card\"><canvas id=\"irraw\" width=\"800\" height=\"220\"></canvas></div>";
 
   // Play notes UI
   html += "<h3>Play Notes</h3><div class=\"grid\">";
@@ -600,37 +570,38 @@ String page()
 
   // client JS: poll /status and update charts (use raw string for safety)
   const char* jsPart = R"JS(
-let charts=[];
-let dataBuf=[];
-for(let i=0;i<channels;i++){dataBuf[i]=[];}
-function makeCharts(){
-  for(let i=0;i<channels;i++){
-    const ctx=document.getElementById('c'+i).getContext('2d');
-    charts[i]=new Chart(ctx,{type:'line',data:{labels:[],datasets:[{label:'IR',data:[],borderColor:'rgb(75,192,192)',tension:0.2,pointRadius:0}]},options:{animation:false,scales:{x:{display:false},y:{beginAtZero:true}}}});
-  }
-}
-makeCharts();
+let rawBuf=[];
+const rawChart=new Chart(document.getElementById('irraw').getContext('2d'),{
+  type:'line',
+  data:{labels:[],datasets:[{label:'IR_ANALOG raw ADC',data:[],borderColor:'#e4572e',tension:0.15,pointRadius:0}]},
+  options:{animation:false,scales:{x:{display:false},y:{beginAtZero:true,max:4095}}}
+});
 function shiftPush(arr,v,maxlen){arr.push(v);while(arr.length>maxlen) arr.shift();}
 function toggleMCP(pin){fetch('/mcppin?pin='+pin+'&toggle=1');}
+function setMuxChannel(ch){fetch('/muxctl?ch='+ch).catch(e=>console.log('muxctl err',e));}
+function setMuxBit(bit,val){fetch('/muxctl?bit='+bit+'&val='+val).catch(e=>console.log('muxctl err',e));}
+function setIrMod(on){fetch('/irmod?on='+on).catch(e=>console.log('irmod err',e));}
+function toggleIrMod(){fetch('/irmod?toggle=1').catch(e=>console.log('irmod err',e));}
 function updateUI(js){
   document.getElementById('i2c').innerText=(js.i2c.length?js.i2c.join(', '):'none');
   document.getElementById('health').innerText='I2C:'+js.i2c_ok+' MCP:'+js.mcp_ok+' IMU:'+js.imu_ok;
   document.getElementById('imu').innerText='Accel: ('+js.ax.toFixed(2)+', '+js.ay.toFixed(2)+', '+js.az.toFixed(2)+') g | Gyro: ('+js.gx.toFixed(2)+', '+js.gy.toFixed(2)+', '+js.gz.toFixed(2)+') dps';
-  if(js.mcp_pins){
-    let o='';for(let i=0;i<js.mcp_pins.outputs.length;i++){o+='<div>Pin '+js.mcp_pins.outputs[i].pin+': '+(js.mcp_pins.outputs[i].val?'HIGH':'LOW')+' <button onclick="toggleMCP('+js.mcp_pins.outputs[i].pin+')">Toggle</button></div>';}
-    document.getElementById('mcpout').innerHTML=o||'none';
-    let inp='';for(let i=0;i<js.mcp_pins.inputs.length;i++){inp+='<div>Pin '+js.mcp_pins.inputs[i].pin+': '+(js.mcp_pins.inputs[i].val?'HIGH':'LOW')+'</div>';}
-    document.getElementById('mcpin').innerHTML=inp||'none';
-  }
+
+  document.getElementById('s0').innerText=js.s0?1:0;
+  document.getElementById('s1').innerText=js.s1?1:0;
+  document.getElementById('s2').innerText=js.s2?1:0;
+  document.getElementById('muxch').innerText=js.muxChannel;
+  document.getElementById('irmod').innerText=js.irModEnabled?'ON':'OFF';
+
   for(let i=0;i<channels;i++){
     document.getElementById('btn'+i).innerText='CH'+i+': '+(js.buttons[i]?1:0);
-    document.getElementById('val'+i).innerText=js.ir[i];
-    document.getElementById('g'+i).innerText=js.goertzel[i].toFixed(1);
-    shiftPush(dataBuf[i],{x:Date.now(),y:js.ir[i]},50);
-    charts[i].data.labels=dataBuf[i].map(d=>new Date(d.x).toLocaleTimeString());
-    charts[i].data.datasets[0].data=dataBuf[i].map(d=>d.y);
-    charts[i].update('none');
   }
+
+  document.getElementById('rawv').innerText=js.irRaw;
+  shiftPush(rawBuf,{x:Date.now(),y:js.irRaw},120);
+  rawChart.data.labels=rawBuf.map(d=>new Date(d.x).toLocaleTimeString());
+  rawChart.data.datasets[0].data=rawBuf.map(d=>d.y);
+  rawChart.update('none');
 }
 function startTone(freq){
   console.log('startTone called with freq=' + freq);
@@ -798,6 +769,12 @@ void setup()
     js += "\"buttons\": [";
     for (int i = 0; i < IR_CHANNELS; i++) { js += (buttons[i] ? "true" : "false"); if (i < IR_CHANNELS-1) js += ","; }
     js += "],";
+    js += "\"irRaw\":" + String(irRawAdc) + ",";
+    js += "\"muxChannel\":" + String(muxChannel) + ",";
+    js += "\"s0\":" + String((muxChannel & 0x01) ? "true" : "false") + ",";
+    js += "\"s1\":" + String((muxChannel & 0x02) ? "true" : "false") + ",";
+    js += "\"s2\":" + String((muxChannel & 0x04) ? "true" : "false") + ",";
+    js += "\"irModEnabled\":" + String(irModEnabled ? "true" : "false") + ",";
     js += "\"ir\": [";
     for (int i = 0; i < IR_CHANNELS; i++) { js += String(irValues[i]); if (i < IR_CHANNELS-1) js += ","; }
     js += "],";
@@ -859,6 +836,49 @@ void setup()
       uint8_t pin = server.arg("pin").toInt();
       toggleMCPPin(pin);
     }
+    server.send(200, "text/plain", "OK");
+  });
+
+  // Manual MUX control endpoint: /muxctl?ch=0..7 OR /muxctl?bit=0..2&val=0|1
+  server.on("/muxctl", []()
+  {
+    if (server.hasArg("ch"))
+    {
+      int ch = server.arg("ch").toInt();
+      if (ch < 0) ch = 0;
+      if (ch > 7) ch = 7;
+      setIRChannel((uint8_t)ch);
+      logSerialF("MUX: channel set to %d", ch);
+    }
+    else if (server.hasArg("bit") && server.hasArg("val"))
+    {
+      int bit = server.arg("bit").toInt();
+      int val = server.arg("val").toInt() ? 1 : 0;
+      if (bit >= 0 && bit <= 2)
+      {
+        uint8_t ch = muxChannel;
+        if (val) ch |= (1 << bit);
+        else ch &= ~(1 << bit);
+        setIRChannel(ch);
+        logSerialF("MUX: bit S%d set to %d (channel=%d)", bit, val, ch);
+      }
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  // Manual IR modulation control endpoint: /irmod?on=0|1 OR /irmod?toggle=1
+  server.on("/irmod", []()
+  {
+    if (server.hasArg("on"))
+    {
+      irModEnabled = server.arg("on").toInt() != 0;
+    }
+    else if (server.hasArg("toggle"))
+    {
+      irModEnabled = !irModEnabled;
+    }
+    digitalWrite(IR_MODULATION_PIN, irModEnabled ? HIGH : LOW);
+    logSerialF("IR modulation: %s", irModEnabled ? "ON" : "OFF");
     server.send(200, "text/plain", "OK");
   });
 
@@ -931,13 +951,6 @@ void loop()
     readMCP();
     readIMU();
     readIR();
-
-    // 1 Hz IR modulation
-    if (millis() - lastIRToggle >= 500)
-    {
-      lastIRToggle = millis();
-      irPwmState = !irPwmState;
-      digitalWrite(IR_MODULATION_PIN, irPwmState);
-    }
+    digitalWrite(IR_MODULATION_PIN, irModEnabled ? HIGH : LOW);
   }
 }

@@ -92,12 +92,6 @@ volatile float toneFrequency = 440.0f;
 static const int AUDIO_SAMPLE_RATE = 44100;
 static const int AUDIO_BUF_SAMPLES = 512;
 
-// Audio test sequence (plays 3 notes 5 seconds after boot)
-uint32_t bootTime = 0;
-bool audioTestRun = false;
-uint32_t audioTestStartTime = 0;
-int audioTestNote = 0; // 0=C4, 1=D4, 2=E4, 3=done
-
 // IMU data (LSM6DS3)
 float imu_ax = 0.0f, imu_ay = 0.0f, imu_az = 0.0f;
 float imu_gx = 0.0f, imu_gy = 0.0f, imu_gz = 0.0f;
@@ -728,30 +722,6 @@ void playToneTask(void* pvParameters)
   }
 }
 
-// Audio test task - runs separately from main loop
-void audioTestTask(void* pvParameters)
-{
-  vTaskDelay(5000 / portTICK_PERIOD_MS); // wait 5 seconds
-
-  logSerial("AUDIO TEST: Starting 3-note sequence");
-  tonePlaying = true;
-  toneFrequency = 261.63f; // C4
-  logSerial("AUDIO TEST: Playing note 0 (C4 261.63 Hz)");
-  vTaskDelay(1000 / portTICK_PERIOD_MS);
-
-  toneFrequency = 293.66f; // D4
-  logSerial("AUDIO TEST: Playing note 1 (D4 293.66 Hz)");
-  vTaskDelay(1000 / portTICK_PERIOD_MS);
-
-  toneFrequency = 329.63f; // E4
-  logSerial("AUDIO TEST: Playing note 2 (E4 329.63 Hz)");
-  vTaskDelay(1000 / portTICK_PERIOD_MS);
-
-  tonePlaying = false;
-  logSerial("AUDIO TEST: Complete");
-  vTaskDelete(NULL);
-}
-
 // =========================
 // Setup
 // =========================
@@ -761,7 +731,6 @@ void setup()
   Serial.begin(115200);
   delay(500);
   logSerial("\n=== STHYMULI BOOT ===");
-  bootTime = millis();
   
   pinMode(6, OUTPUT);
   digitalWrite(6, HIGH); // PWR_ON latch
@@ -941,14 +910,6 @@ void setup()
 
   // start audio task
   xTaskCreatePinnedToCore(playToneTask, "playTone", 4096, NULL, 1, NULL, 1);
-
-  // Disable watchdog to prevent reboot during audio test
-  disableCore0WDT();
-  disableCore1WDT();
-  logSerial("Watchdogs disabled for audio test");
-
-  // Start audio test task
-  xTaskCreatePinnedToCore(audioTestTask, "audioTest", 2048, NULL, 1, NULL, 0);
 
   server.begin();
 }
